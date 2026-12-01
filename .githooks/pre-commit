@@ -1,0 +1,38 @@
+#!/bin/sh
+# Pre-commit hook: block committing .env files or real API tokens/secrets.
+
+staged_files=$(git diff --cached --name-only --diff-filter=ACM)
+[ -z "$staged_files" ] && exit 0
+
+for f in $staged_files; do
+  case "$f" in
+    .env|.env.*)
+      if [ "$f" != ".env.example" ]; then
+        echo "BLOCKED: Refusing to commit secret env file '$f'."
+        exit 1
+      fi
+      ;;
+  esac
+done
+
+# Scan staged file contents (excluding test definitions of secret patterns)
+for f in $staged_files; do
+  case "$f" in
+    .githooks/pre-commit|tests/test_no_secrets.py) continue ;;
+  esac
+
+  if git show ":$f" | grep -qE "(apify_api_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY|mongodb(\+srv)?://[^/[:space:]]+:[^@[:space:]]+@)"; then
+    echo "BLOCKED: Potential secret or API token detected in staged file '$f'."
+    echo "Remove the secret and store it in .env (never commit secrets)."
+    exit 1
+  fi
+
+  if [ "$f" = ".env.example" ]; then
+    if git show ":$f" | grep -qE "^(GITHUB_TOKEN|APIFY_TOKEN|APIFY_TOKENS|API_SECRET|MONGO_URL)=.+"; then
+      echo "BLOCKED: '.env.example' must not contain non-empty secret values."
+      exit 1
+    fi
+  fi
+done
+
+exit 0

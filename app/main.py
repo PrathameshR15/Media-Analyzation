@@ -1,5 +1,8 @@
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+import hmac
+import time
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -89,18 +92,40 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=("*" not in CORS_ORIGINS),
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
+
+_RATE_LIMIT_PATHS = {"/api/scrape-all", "/api/sync", "/api/social/sync", "/api/contracts/sync", "/api/github/admin-sync"}
+_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
 
 
 @app.middleware("http")
-async def api_key_guard(request: Request, call_next):
+async def security_and_rate_limit_middleware(request: Request, call_next):
+    # 1. API Key check on state-changing routes when API_SECRET is configured
     if API_SECRET and request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path.startswith("/api/"):
-        if request.headers.get("X-API-Key", "") != API_SECRET:
+        provided = request.headers.get("X-API-Key", "")
+        if not hmac.compare_digest(provided, API_SECRET):
             return JSONResponse(status_code=401, content={"detail": "Invalid or missing X-API-Key header"})
-    return await call_next(request)
+
+    # 2. Per-IP rate limit on heavy sync endpoints (max 10 requests / 60s)
+    if request.method == "POST" and request.url.path in _RATE_LIMIT_PATHS:
+        client_ip = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        q = _rate_buckets[client_ip]
+        while q and (now - q[0]) > 60.0:
+            q.popleft()
+        if len(q) >= 10:
+            return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded. Wait 60 seconds."})
+        q.append(now)
+
+    response = await call_next(request)
+    # 3. Security headers
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 class RepoCreate(BaseModel):
@@ -1309,10 +1334,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         `Repos: ${h.tracked_repos} · GitHub Users: ${h.participants} · Social Targets: ${h.social_targets} · PAT: ${h.pat_configured ? 'Yes' : 'No'} · Apify: ${h.apify_configured ? 'Yes' : 'No'}`;
     }
 
+    function escHtml(s) {
+      return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function safeUrl(u) {
+      const s = String(u ?? '').trim();
+      return (s.startsWith('https://') || s.startsWith('http://')) ? escHtml(s) : '#';
+    }
+
     function fmtDate(iso) {
       if (!iso) return '—';
       const d = new Date(iso);
-      return isNaN(d.getTime()) ? iso : d.toLocaleString();
+      return isNaN(d.getTime()) ? escHtml(iso) : escHtml(d.toLocaleString());
     }
 
     let toastTimer = null;
@@ -1330,36 +1364,36 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const lb = await (await fetch('/api/leaderboard')).json();
       const lbBody = document.getElementById('lbBody');
       lbBody.innerHTML = lb.leaderboard.length ? lb.leaderboard.map(r => `
-        <tr style="cursor:pointer;" onclick="selectGithubUser('${r.github_username}')">
-          <td><span class="badge">#${r.rank}</span></td>
-          <td><strong>${r.name || r.github_username}</strong> (<a href="${r.github_url}" target="_blank" onclick="event.stopPropagation()">@${r.github_username}</a>)</td>
-          <td><strong>${r.score}</strong></td>
-          <td>${r.total_changes} (<span class="plus">+${r.additions}</span> / <span class="minus">-${r.deletions}</span>)</td>
-          <td>${r.commits}</td>
-          <td>${r.prs_merged}</td>
-          <td>${r.active_days} / ${lb.window_days}</td>
+        <tr style="cursor:pointer;" data-user="${escHtml(r.github_username)}" onclick="selectGithubUser(this.dataset.user)">
+          <td><span class="badge">#${Number(r.rank)}</span></td>
+          <td><strong>${escHtml(r.name || r.github_username)}</strong> (<a href="${safeUrl(r.github_url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">@${escHtml(r.github_username)}</a>)</td>
+          <td><strong>${Number(r.score)}</strong></td>
+          <td>${Number(r.total_changes)} (<span class="plus">+${Number(r.additions)}</span> / <span class="minus">-${Number(r.deletions)}</span>)</td>
+          <td>${Number(r.commits)}</td>
+          <td>${Number(r.prs_merged)}</td>
+          <td>${Number(r.active_days)} / ${Number(lb.window_days)}</td>
           <td>${fmtDate(r.last_scraped_at)}</td>
         </tr>`).join('') : '<tr><td colspan="8">No activity yet.</td></tr>';
 
       const ghSel = document.getElementById('ghUserFilter');
       const prevGh = ghSel.value;
       ghSel.innerHTML = (lb.leaderboard.length
-        ? lb.leaderboard.map(r => `<option value="${r.github_username}">${r.name || r.github_username} (@${r.github_username})</option>`).join('')
+        ? lb.leaderboard.map(r => `<option value="${escHtml(r.github_username)}">${escHtml(r.name || r.github_username)} (@${escHtml(r.github_username)})</option>`).join('')
         : '<option value="">No contributors yet</option>');
       if ([...ghSel.options].some(o => o.value === prevGh)) ghSel.value = prevGh;
 
       const d = document.getElementById('dailyDate').value || today;
       document.getElementById('dailyTitle').innerText = `GitHub Daily Breakdown (${d} UTC)`;
-      const daily = await (await fetch(`/api/analytics/daily?date=${d}`)).json();
+      const daily = await (await fetch(`/api/analytics/daily?date=${encodeURIComponent(d)}`)).json();
       const dBody = document.getElementById('dailyBody');
       dBody.innerHTML = daily.contributors.length ? daily.contributors.map(c => `
-        <tr style="cursor:pointer;" onclick="selectGithubUser('${c.github_username}')">
-          <td>#${c.rank}</td>
-          <td>@${c.github_username}</td>
-          <td><strong>${c.score}</strong></td>
-          <td>${c.total_changes} (<span class="plus">+${c.additions}</span> / <span class="minus">-${c.deletions}</span>)</td>
-          <td>${c.commits}</td>
-          <td>${c.prs_merged}</td>
+        <tr style="cursor:pointer;" data-user="${escHtml(c.github_username)}" onclick="selectGithubUser(this.dataset.user)">
+          <td>#${Number(c.rank)}</td>
+          <td>@${escHtml(c.github_username)}</td>
+          <td><strong>${Number(c.score)}</strong></td>
+          <td>${Number(c.total_changes)} (<span class="plus">+${Number(c.additions)}</span> / <span class="minus">-${Number(c.deletions)}</span>)</td>
+          <td>${Number(c.commits)}</td>
+          <td>${Number(c.prs_merged)}</td>
         </tr>`).join('') : '<tr><td colspan="6">No activity for this date.</td></tr>';
 
       await loadGithubUserReport();
@@ -1411,10 +1445,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const commits = rep.recent_commits || [];
       bodyEl.innerHTML = commits.length ? commits.map(c => `
         <tr>
-          <td><code>${c.sha}</code></td>
-          <td>${c.date}</td>
-          <td>${(c.message || '').split('\\n')[0]}</td>
-          <td><span class="plus">+${c.additions}</span> / <span class="minus">-${c.deletions}</span></td>
+          <td><code>${escHtml(c.sha)}</code></td>
+          <td>${escHtml(c.date)}</td>
+          <td>${escHtml((c.message || '').split('\\n')[0])}</td>
+          <td><span class="plus">+${Number(c.additions)}</span> / <span class="minus">-${Number(c.deletions)}</span></td>
         </tr>`).join('') : '<tr><td colspan="4">No commits yet.</td></tr>';
     }
 
@@ -1422,8 +1456,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const sel = document.getElementById('igProfileFilter');
       const prev = sel.value;
       const targets = await (await fetch(`/api/social/targets?platform=${encodeURIComponent(activePlatform)}`)).json();
-      sel.innerHTML = `<option value="">All ${PLATFORM_LABELS[activePlatform]} Users</option>` +
-        targets.map(t => `<option value="${t.handle_or_url}">${t.handle_or_url}</option>`).join('');
+      sel.innerHTML = `<option value="">All ${escHtml(PLATFORM_LABELS[activePlatform])} Users</option>` +
+        targets.map(t => `<option value="${escHtml(t.handle_or_url)}">${escHtml(t.handle_or_url)}</option>`).join('');
       if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
     }
 
@@ -1442,17 +1476,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const soc = await (await fetch('/api/social/leaderboard' + qs)).json();
       const sBody = document.getElementById('socialBody');
       sBody.innerHTML = soc.leaderboard.length ? soc.leaderboard.map(s => `
-        <tr style="cursor:pointer;" onclick="selectProfile('${s.handle_or_url}')">
-          <td><span class="badge">#${s.rank}</span></td>
-          <td>${s.handle_or_url}</td>
-          <td><strong>${s.engagement_score}</strong></td>
-          <td><span class="plus">+${s.daily_gain ?? 0}</span></td>
-          <td>${s.posts_count}</td>
-          <td>${s.total_likes}</td>
-          <td>${s.total_comments}</td>
-          <td>${s.total_views}</td>
+        <tr style="cursor:pointer;" data-target="${escHtml(s.handle_or_url)}" onclick="selectProfile(this.dataset.target)">
+          <td><span class="badge">#${Number(s.rank)}</span></td>
+          <td>${escHtml(s.handle_or_url)}</td>
+          <td><strong>${Number(s.engagement_score)}</strong></td>
+          <td><span class="plus">+${Number(s.daily_gain ?? 0)}</span></td>
+          <td>${Number(s.posts_count)}</td>
+          <td>${Number(s.total_likes)}</td>
+          <td>${Number(s.total_comments)}</td>
+          <td>${Number(s.total_views)}</td>
           <td>${fmtDate(s.last_scraped_at || s.snapshot_date)}</td>
-        </tr>`).join('') : `<tr><td colspan="9">No ${PLATFORM_LABELS[activePlatform]} users tracked yet.</td></tr>`;
+        </tr>`).join('') : `<tr><td colspan="9">No ${escHtml(PLATFORM_LABELS[activePlatform])} users tracked yet.</td></tr>`;
 
       await renderPostChart(qs);
     }
@@ -1635,16 +1669,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const rows = res.leaderboard || [];
       const body = document.getElementById('contractsBody');
       body.innerHTML = rows.length ? rows.map(c => `
-        <tr style="cursor:pointer;" onclick="loadContractTxs('${c.contract_address}')">
-          <td><span class="badge">#${c.rank}</span></td>
-          <td><strong>${c.participant_name}</strong> (<a href="${c.explorer_url}" target="_blank" onclick="event.stopPropagation()">${c.contract_name} · ${c.contract_address.slice(0,8)}…</a>)</td>
-          <td><strong>${c.score}</strong></td>
-          <td>${c.gas_spent.toLocaleString()}</td>
-          <td>${c.caller_gas_generated.toLocaleString()}</td>
-          <td><strong>${c.total_tx_count ?? ((c.tx_count || 0) + (c.failed_tx_count || 0))}</strong></td>
-          <td>${c.tx_count}</td>
-          <td>${c.failed_tx_count > 0 ? `<span class="minus">❌ ${c.failed_tx_count}</span>` : '0'}</td>
-          <td>${c.unique_callers}</td>
+        <tr style="cursor:pointer;" data-addr="${escHtml(c.contract_address)}" onclick="loadContractTxs(this.dataset.addr)">
+          <td><span class="badge">#${Number(c.rank)}</span></td>
+          <td><strong>${escHtml(c.participant_name)}</strong> (<a href="${safeUrl(c.explorer_url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">${escHtml(c.contract_name)} · ${escHtml(c.contract_address.slice(0,8))}…</a>)</td>
+          <td><strong>${Number(c.score)}</strong></td>
+          <td>${Number(c.gas_spent).toLocaleString()}</td>
+          <td>${Number(c.caller_gas_generated).toLocaleString()}</td>
+          <td><strong>${Number(c.total_tx_count ?? ((c.tx_count || 0) + (c.failed_tx_count || 0)))}</strong></td>
+          <td>${Number(c.tx_count)}</td>
+          <td>${c.failed_tx_count > 0 ? `<span class="minus">❌ ${Number(c.failed_tx_count)}</span>` : '0'}</td>
+          <td>${Number(c.unique_callers)}</td>
           <td>${c.is_verified ? '✅ Yes' : '❌ No'}</td>
           <td>${fmtDate(c.last_scraped_at)}</td>
         </tr>`).join('') : '<tr><td colspan="11">No contracts tracked yet.</td></tr>';
@@ -1681,11 +1715,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const body = document.getElementById('contractTxBody');
       body.innerHTML = txs.length ? txs.map(tx => `
         <tr>
-          <td><a href="${tx.explorer_url}" target="_blank"><code>${tx.tx_hash.slice(0, 12)}…</code></a></td>
-          <td><code>${tx.from_address.slice(0, 10)}…</code></td>
-          <td>${tx.tx_date}</td>
+          <td><a href="${safeUrl(tx.explorer_url)}" target="_blank" rel="noopener noreferrer"><code>${escHtml(tx.tx_hash.slice(0, 12))}…</code></a></td>
+          <td><code>${escHtml(tx.from_address.slice(0, 10))}…</code></td>
+          <td>${escHtml(tx.tx_date)}</td>
           <td>${tx.status === 'ok' ? '<span class="plus">✅ ok</span>' : '<span class="minus">❌ failed</span>'}</td>
-          <td>${(tx.gas_used || 0).toLocaleString()}</td>
+          <td>${Number(tx.gas_used || 0).toLocaleString()}</td>
         </tr>`).join('') : '<tr><td colspan="5">No transactions recorded yet.</td></tr>';
     }
 
@@ -1722,12 +1756,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const grows = grand.leaderboard || [];
       document.getElementById('grandBody').innerHTML = grows.length ? grows.map(r => `
         <tr>
-          <td><span class="badge">#${r.rank}</span></td>
-          <td><strong>${r.participant}</strong></td>
-          <td><strong class="plus">${r.final_score}</strong></td>
-          <td>${r.contracts_weighted} <span class="status">(raw: ${r.contracts_raw})</span></td>
-          <td>${r.social_weighted} <span class="status">(raw: ${r.social_raw})</span></td>
-          <td>${r.github_weighted} <span class="status">(raw: ${r.github_raw})</span></td>
+          <td><span class="badge">#${Number(r.rank)}</span></td>
+          <td><strong>${escHtml(r.participant)}</strong></td>
+          <td><strong class="plus">${Number(r.final_score)}</strong></td>
+          <td>${Number(r.contracts_weighted)} <span class="status">(raw: ${Number(r.contracts_raw)})</span></td>
+          <td>${Number(r.social_weighted)} <span class="status">(raw: ${Number(r.social_raw)})</span></td>
+          <td>${Number(r.github_weighted)} <span class="status">(raw: ${Number(r.github_raw)})</span></td>
           <td>${fmtDate(r.last_scraped_at)}</td>
         </tr>`).join('') : '<tr><td colspan="7">No participant data yet.</td></tr>';
 
@@ -1744,11 +1778,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const body = document.getElementById('overallBody');
       body.innerHTML = rows.length ? rows.map(r => `
         <tr>
-          <td><span class="badge">#${r.rank}</span></td>
-          <td><strong>${r.participant}</strong></td>
-          <td><strong>${r.final_score}</strong></td>
-          <td>${(r.platforms || []).map(p => `<span class="badge">${p.toUpperCase()}</span>`).join(' ')}</td>
-          <td>${Object.entries(r.normalized_scores || {}).map(([k, v]) => `${k}: ${v}`).join(' · ')}</td>
+          <td><span class="badge">#${Number(r.rank)}</span></td>
+          <td><strong>${escHtml(r.participant)}</strong></td>
+          <td><strong>${Number(r.final_score)}</strong></td>
+          <td>${(r.platforms || []).map(p => `<span class="badge">${escHtml(p.toUpperCase())}</span>`).join(' ')}</td>
+          <td>${Object.entries(r.normalized_scores || {}).map(([k, v]) => `${escHtml(k)}: ${Number(v)}`).join(' · ')}</td>
           <td>${fmtDate(r.last_scraped_at)}</td>
         </tr>`).join('') : '<tr><td colspan="6">No social ranking data yet.</td></tr>';
     }

@@ -234,6 +234,18 @@ class TestSocialScoring(unittest.TestCase):
         k5, _ = match_participant_key("Rahul Verma", groups)
         self.assertNotEqual(k4, k5)
 
+    def test_security_hardening_present(self):
+        from app.config import CORS_ORIGINS
+        from app.main import app, dashboard
+
+        html = dashboard()
+        self.assertIn("escHtml", html)
+        self.assertIn("safeUrl", html)
+        cors_mw = [m for m in app.user_middleware if "CORSMiddleware" in str(m.cls)]
+        self.assertTrue(cors_mw)
+        if "*" in CORS_ORIGINS:
+            self.assertFalse(cors_mw[0].kwargs.get("allow_credentials"))
+
 
 if __name__ == "__main__":
     unittest.main()
