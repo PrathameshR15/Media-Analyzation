@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, timezone
+import html as html_lib
+import re
 import httpx
 from sqlalchemy.orm import Session
 
@@ -10,7 +12,11 @@ from app.config import (
     APIFY_TOKENS,
     APIFY_X_ACTOR,
     APIFY_X_RESULTS_LIMIT,
+    BROWSERLESS_BASE_URL,
+    BROWSERLESS_TOKEN,
+    BROWSERLESS_TOKENS,
     BUILDATHON_DAYS,
+    SOCIAL_SYNC_COOLDOWN_MINUTES,
 )
 from app.models import (
     AppSetting,
@@ -222,6 +228,18 @@ def compute_unified_ranking(entries: list[dict]) -> list[dict]:
     return ranked
 
 
+_active_apify_index: int = 0
+
+
+def _iter_apify_cycle(tokens: list[str], start_idx: int = 0) -> list[tuple[int, str]]:
+    """Return (index, token) pairs in cyclic order starting from start_idx."""
+    n = len(tokens)
+    if n == 0:
+        return []
+    start = start_idx % n
+    return [((start + offset) % n, tokens[(start + offset) % n]) for offset in range(n)]
+
+
 async def _token_has_quota(client: httpx.AsyncClient, tok: str) -> bool:
     """Check free /users/me/limits endpoint; return False only when monthly quota is exhausted."""
     try:
@@ -237,24 +255,29 @@ async def _token_has_quota(client: httpx.AsyncClient, tok: str) -> bool:
 
 
 async def _run_apify_actor(actor_id: str, payload: dict) -> tuple[list[dict] | None, str | None]:
+    global _active_apify_index
     if not APIFY_TOKENS:
         return None, "APIFY_TOKEN / APIFY_TOKENS not set in .env"
     endpoint = f"{APIFY_BASE}/acts/{actor_id.replace('/', '~')}/run-sync-get-dataset-items"
     last_err = None
     async with httpx.AsyncClient(timeout=120.0) as client:
-        for tok in APIFY_TOKENS:
+        for idx, tok in _iter_apify_cycle(APIFY_TOKENS, _active_apify_index):
             if not await _token_has_quota(client, tok):
-                last_err = "Token quota exhausted"
+                last_err = f"Token #{idx + 1} quota exhausted"
+                _active_apify_index = (idx + 1) % len(APIFY_TOKENS)
                 continue
             resp = await client.post(endpoint, params={"token": tok}, json=payload)
             if resp.status_code in (200, 201):
                 items = resp.json()
                 if not isinstance(items, list):
                     return None, "Unexpected Apify response"
+                _active_apify_index = idx
                 return items, None
             last_err = f"Apify API {resp.status_code}: {resp.text[:300]}"
-            if resp.status_code not in (402, 403, 429):
-                return None, last_err
+            if resp.status_code in (401, 402, 403, 429):
+                _active_apify_index = (idx + 1) % len(APIFY_TOKENS)
+                continue
+            return None, last_err
     return None, last_err or "All Apify tokens exhausted"
 
 
@@ -441,9 +464,163 @@ async def sync_instagram_target(db: Session, target: SocialTarget) -> dict:
         return {"target": target.handle_or_url, "platform": "instagram", "status": "error", "error": str(exc)}
 
 
+_X_TWITTER_EPOCH_MS = 1288834974657
+
+
+def _parse_compact_int(raw: str | None) -> int | None:
+    """Parse counts like '1,234', '2.5K', '1.1M' into an integer, or None if no digits."""
+    if not raw:
+        return None
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*([KMB])?", raw.strip(), flags=re.IGNORECASE)
+    if not m:
+        return None
+    num_str = m.group(1)
+    suffix = (m.group(2) or "").upper()
+    if suffix:
+        val = float(num_str.replace(",", ""))
+        mult = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}[suffix]
+        return max(0, int(round(val * mult)))
+    return max(0, int(num_str.replace(",", "").replace(".", "")))
+
+
+def _snowflake_to_utc(tweet_id: str) -> datetime | None:
+    """Decode an X/Twitter numeric status ID into its exact UTC timestamp."""
+    if not tweet_id or not tweet_id.isdigit():
+        return None
+    tid = int(tweet_id)
+    if tid < 1_000_000_000_000:
+        return None
+    ts_ms = (tid >> 22) + _X_TWITTER_EPOCH_MS
+    return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+
+
+def _extract_x_action_count(block: str, action: str, testid: str) -> int | None:
+    """Extract reply/repost/like/view count from Browserless-rendered X DOM."""
+    m = re.search(
+        rf'data-engagement-action="{re.escape(action)}"[^>]*>(.*?)</button>',
+        block,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if not m:
+        m = re.search(
+            rf'data-testid="{re.escape(testid)}"[^>]*>(.*?)</button>',
+            block,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+    if not m:
+        return None
+    seg = m.group(0)
+    aria = re.search(r'aria-label="([^"]+)"', seg, flags=re.IGNORECASE)
+    if aria:
+        parsed = _parse_compact_int(aria.group(1))
+        if parsed is not None:
+            return parsed
+    vis = re.search(r'class="[^"]*x-animated-count-visual[^"]*"[^>]*>([^<]+)<', seg, flags=re.IGNORECASE)
+    if vis:
+        return _parse_compact_int(vis.group(1))
+    return None
+
+
+def _parse_x_browserless_html(raw_html: str, target_url: str, limit: int = 10) -> list[dict]:
+    """Parse X profile HTML returned by Browserless /content into normalized post dicts."""
+    blocks = re.findall(r"<li[^>]*>.*?</li>", raw_html, flags=re.IGNORECASE | re.DOTALL)
+    if not any("/status/" in b for b in blocks):
+        blocks = re.findall(r"<article[^>]*>.*?</article>", raw_html, flags=re.IGNORECASE | re.DOTALL)
+
+    normalized: list[dict] = []
+    seen_ids: set[str] = set()
+    for block in blocks:
+        m_status = re.search(r'(?:data-href|href)="(/[^/"\s]+/status/(\d+))"', block)
+        if not m_status:
+            continue
+        rel_path, tid = m_status.group(1), m_status.group(2)
+        if tid in seen_ids:
+            continue
+        seen_ids.add(tid)
+
+        m_time = re.search(r'<time[^>]+datetime="([^"]+)"', block, flags=re.IGNORECASE)
+        posted_at = _parse_ts(m_time.group(1)) if m_time else _snowflake_to_utc(tid)
+
+        m_text = re.search(
+            r'data-testid="tweetText"[^>]*>(.*?)</div>', block, flags=re.IGNORECASE | re.DOTALL
+        )
+        if not m_text:
+            m_text = re.search(r'<div[^>]+lang="[^"]*"[^>]*>(.*?)</div>', block, flags=re.IGNORECASE | re.DOTALL)
+        caption = ""
+        if m_text:
+            caption = html_lib.unescape(re.sub(r"<[^>]+>", " ", m_text.group(1)))
+            caption = re.sub(r"\s+", " ", caption).strip()
+
+        normalized.append(
+            {
+                "post_url": f"https://x.com{rel_path}",
+                "short_code": tid,
+                "caption": caption,
+                "likes": _extract_x_action_count(block, "like", "like"),
+                "comments": _extract_x_action_count(block, "reply", "reply"),
+                "reposts": _extract_x_action_count(block, "retweet", "retweet"),
+                "views": _extract_x_action_count(block, "generic", "analytics"),
+                "posted_at": posted_at,
+            }
+        )
+        if len(normalized) >= max(1, limit):
+            break
+    return normalized
+
+
+_active_browserless_index: int = 0
+
+
+async def _fetch_x_via_browserless(target_url: str, limit: int) -> tuple[list[dict] | None, str | None]:
+    """Fetch public X profile posts via Browserless /content?stealth=true with token fallback cycling."""
+    global _active_browserless_index
+    if not BROWSERLESS_TOKENS:
+        return None, "BROWSERLESS_TOKEN not set"
+    endpoint = f"{BROWSERLESS_BASE_URL}/content"
+    last_err = None
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        for idx, tok in _iter_apify_cycle(BROWSERLESS_TOKENS, _active_browserless_index):
+            try:
+                resp = await client.post(
+                    endpoint,
+                    params={"token": tok, "stealth": "true"},
+                    json={
+                        "url": target_url,
+                        "gotoOptions": {"waitUntil": "networkidle2", "timeout": 30000},
+                    },
+                )
+            except Exception as exc:
+                last_err = f"Browserless error: {exc}"
+                _active_browserless_index = (idx + 1) % len(BROWSERLESS_TOKENS)
+                continue
+            if resp.status_code in (200, 201):
+                _active_browserless_index = idx
+                parsed = _parse_x_browserless_html(resp.text, target_url, limit=limit)
+                return parsed, None
+            last_err = f"Browserless {resp.status_code}: {resp.text[:250]}"
+            if resp.status_code in (401, 402, 403, 429):
+                _active_browserless_index = (idx + 1) % len(BROWSERLESS_TOKENS)
+                continue
+            return None, last_err
+    return None, last_err or "All Browserless tokens exhausted"
+
+
 async def sync_x_target(db: Session, target: SocialTarget) -> dict:
-    """Run hyperbach/x-tweet-scraper for one X/Twitter target (15-day window)."""
+    """Sync X/Twitter target via Browserless (stealth) when configured, else Apify."""
     try:
+        if BROWSERLESS_TOKEN:
+            bl_items, bl_err = await _fetch_x_via_browserless(
+                target.handle_or_url, APIFY_X_RESULTS_LIMIT
+            )
+            if bl_err is None and bl_items is not None:
+                return _save_posts_and_snapshot(db, target, bl_items)
+            return {
+                "target": target.handle_or_url,
+                "platform": "x",
+                "status": "error",
+                "error": bl_err or "Browserless X sync failed (Apify not called)",
+            }
+
         items, err = await _run_apify_actor(
             APIFY_X_ACTOR,
             {
@@ -530,25 +707,69 @@ async def sync_linkedin_target(db: Session, target: SocialTarget) -> dict:
         return {"target": target.handle_or_url, "platform": "linkedin", "status": "error", "error": str(exc)}
 
 
-def is_apify_blocked(db: Session) -> bool:
-    row = db.query(AppSetting).filter(AppSetting.key == "apify_blocked").first()
+def _get_bool_setting(db: Session, key: str) -> bool:
+    row = db.query(AppSetting).filter(AppSetting.key == key).first()
     return bool(row and row.value == "true")
 
 
-def set_apify_blocked(db: Session, blocked: bool) -> bool:
-    row = db.query(AppSetting).filter(AppSetting.key == "apify_blocked").first()
+def _set_bool_setting(db: Session, key: str, value: bool) -> bool:
+    row = db.query(AppSetting).filter(AppSetting.key == key).first()
     if not row:
-        row = AppSetting(key="apify_blocked", value="true" if blocked else "false")
+        row = AppSetting(key=key, value="true" if value else "false")
         db.add(row)
     else:
-        row.value = "true" if blocked else "false"
+        row.value = "true" if value else "false"
         row.updated_at = datetime.now(timezone.utc)
     db.commit()
-    return blocked
+    return value
 
 
-async def sync_social_target(db: Session, target: SocialTarget) -> dict:
-    if is_apify_blocked(db):
+def is_apify_blocked(db: Session) -> bool:
+    return _get_bool_setting(db, "apify_blocked")
+
+
+def set_apify_blocked(db: Session, blocked: bool) -> bool:
+    return _set_bool_setting(db, "apify_blocked", blocked)
+
+
+def is_browserless_blocked(db: Session) -> bool:
+    return _get_bool_setting(db, "browserless_blocked")
+
+
+def set_browserless_blocked(db: Session, blocked: bool) -> bool:
+    return _set_bool_setting(db, "browserless_blocked", blocked)
+
+
+def check_social_sync_cooldown(target: SocialTarget, force: bool = False) -> dict | None:
+    """Return a skip result if target was synced within SOCIAL_SYNC_COOLDOWN_MINUTES."""
+    if not force and SOCIAL_SYNC_COOLDOWN_MINUTES > 0 and target.last_synced_at is not None:
+        last_utc = _as_utc(target.last_synced_at)
+        if last_utc is not None and (datetime.now(timezone.utc) - last_utc) < timedelta(
+            minutes=SOCIAL_SYNC_COOLDOWN_MINUTES
+        ):
+            return {
+                "target": target.handle_or_url,
+                "platform": target.platform,
+                "status": "skipped",
+                "reason": f"Synced within last {SOCIAL_SYNC_COOLDOWN_MINUTES}m (0 credits spent)",
+            }
+    return None
+
+
+async def sync_social_target(db: Session, target: SocialTarget, force: bool = False) -> dict:
+    skipped = check_social_sync_cooldown(target, force=force)
+    if skipped is not None:
+        return skipped
+
+    uses_browserless = target.platform == "x" and bool(BROWSERLESS_TOKEN)
+    if uses_browserless and is_browserless_blocked(db):
+        return {
+            "target": target.handle_or_url,
+            "platform": target.platform,
+            "status": "blocked",
+            "error": "Browserless is LOCKED by Quota Block switch in UI (0 credits spent)",
+        }
+    if not uses_browserless and is_apify_blocked(db):
         return {
             "target": target.handle_or_url,
             "platform": target.platform,
@@ -569,11 +790,11 @@ async def sync_social_target(db: Session, target: SocialTarget) -> dict:
     }
 
 
-async def sync_all_social_targets(db: Session) -> list[dict]:
+async def sync_all_social_targets(db: Session, force: bool = False) -> list[dict]:
     targets = db.query(SocialTarget).filter(SocialTarget.is_active.is_(True)).all()
     results = []
     for t in targets:
-        results.append(await sync_social_target(db, t))
+        results.append(await sync_social_target(db, t, force=force))
     return results
 
 
@@ -586,13 +807,15 @@ async def get_apify_quotas() -> dict:
     total_used = 0.0
     total_max = 0.0
 
+    active_idx = _active_apify_index % len(APIFY_TOKENS)
     async with httpx.AsyncClient(timeout=15.0) as client:
         for idx, tok in enumerate(APIFY_TOKENS, start=1):
             label = f"Token #{idx} (…{tok[-4:]})" if len(tok) >= 4 else f"Token #{idx}"
+            is_active = (idx - 1) == active_idx
             try:
                 resp = await client.get(f"{APIFY_BASE}/users/me/limits", params={"token": tok})
                 if resp.status_code != 200:
-                    tokens_info.append({"label": label, "ok": False, "error": f"HTTP {resp.status_code}"})
+                    tokens_info.append({"label": label, "active": is_active, "ok": False, "error": f"HTTP {resp.status_code}"})
                     continue
                 data = (resp.json() or {}).get("data") or {}
                 used = float((data.get("current") or {}).get("monthlyUsageUsd") or 0.0)
@@ -605,6 +828,7 @@ async def get_apify_quotas() -> dict:
                 tokens_info.append(
                     {
                         "label": label,
+                        "active": is_active,
                         "ok": True,
                         "used_usd": round(used, 4),
                         "max_usd": round(max_usd, 2),
@@ -614,7 +838,7 @@ async def get_apify_quotas() -> dict:
                     }
                 )
             except Exception as exc:
-                tokens_info.append({"label": label, "ok": False, "error": str(exc)})
+                tokens_info.append({"label": label, "active": is_active, "ok": False, "error": str(exc)})
 
     agg_used_pct = round((total_used / total_max) * 100, 1) if total_max > 0 else 0.0
     agg_rem_pct = round(max(0.0, 100.0 - agg_used_pct), 1) if total_max > 0 else 0.0

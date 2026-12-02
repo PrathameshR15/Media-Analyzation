@@ -28,7 +28,7 @@ for f in $staged_files; do
   fi
 
   if [ "$f" = ".env.example" ]; then
-    if git show ":$f" | grep -qE "^(GITHUB_TOKEN|APIFY_TOKEN|APIFY_TOKENS|API_SECRET|MONGO_URL)=.+"; then
+    if git show ":$f" | grep -qE "^(GITHUB_TOKEN|APIFY_TOKEN|APIFY_TOKEN_[1-5]|APIFY_TOKENS|API_SECRET|MONGO_URL|BROWSERLESS_TOKEN|BROWSERLESS_TOKEN_[1-5]|BROWSERLESS_TOKENS)=.+"; then
       echo "BLOCKED: '.env.example' must not contain non-empty secret values."
       exit 1
     fi

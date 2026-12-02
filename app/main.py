@@ -16,13 +16,15 @@ from app.apify_sync import (
     compute_unified_ranking,
     get_apify_quotas,
     is_apify_blocked,
+    is_browserless_blocked,
     normalize_social_target,
     score_post_record,
     set_apify_blocked,
+    set_browserless_blocked,
     sync_all_social_targets,
     sync_social_target,
 )
-from app.config import API_SECRET, APIFY_TOKENS, BUILDATHON_DAYS, CORS_ORIGINS, GITHUB_TOKEN, SYNC_INTERVAL_MINUTES
+from app.config import API_SECRET, APIFY_TOKENS, BROWSERLESS_TOKEN, BUILDATHON_DAYS, CORS_ORIGINS, GITHUB_TOKEN, SYNC_INTERVAL_MINUTES
 from app.contract_sync import (
     normalize_contract_address,
     sync_all_contracts,
@@ -49,6 +51,7 @@ from app.models import (
     Participant,
     SmartContractTarget,
     SocialDailySnapshot,
+    SocialPostDailySnapshot,
     SocialPostRecord,
     SocialTarget,
     SyncLog,
@@ -84,7 +87,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="MST Buildathon Tracker",
-    description="15-Day GitHub Project Repo Commit, Changes & PR Leaderboard",
+    description="GitHub, Social Media & Smart Contract Analytics & Leaderboard",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -93,11 +96,11 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
     allow_credentials=("*" not in CORS_ORIGINS),
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-API-Key"],
 )
 
-_RATE_LIMIT_PATHS = {"/api/scrape-all", "/api/sync", "/api/social/sync", "/api/contracts/sync", "/api/github/admin-sync"}
+_RATE_LIMIT_PATHS = {"/api/scrape-all", "/api/sync", "/api/social/sync", "/api/contracts/sync", "/api/github/admin-sync", "/api/candidates/scrape"}
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
 
 
@@ -152,6 +155,15 @@ class ContractCreate(BaseModel):
     participant_name: str | None = None
 
 
+class CandidateCreate(BaseModel):
+    name: str
+    github_username: str | None = None
+    instagram: str | None = None
+    x: str | None = None
+    linkedin: str | None = None
+    contract_address: str | None = None
+
+
 @app.get("/api/health")
 def health(db: Session = Depends(get_db)):
     return {
@@ -193,7 +205,11 @@ async def get_quota(db: Session = Depends(get_db)):
             }
     except Exception:
         pass
-    return {"apify": apify, "github": gh}
+    return {
+        "apify": apify,
+        "browserless": {"configured": bool(BROWSERLESS_TOKEN), "blocked": is_browserless_blocked(db)},
+        "github": gh,
+    }
 
 
 @app.post("/api/github/admin-sync")
@@ -258,6 +274,242 @@ def list_repos(db: Session = Depends(get_db)):
             }
             for l in logs
         ],
+    }
+
+
+@app.post("/api/candidates", status_code=201)
+def register_candidate(payload: CandidateCreate, db: Session = Depends(get_db)):
+    """Register or link a candidate across GitHub, Instagram, X, LinkedIn, and Smart Contract (0 credits)."""
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Candidate name is required")
+
+    added: list[str] = []
+    existing: list[str] = []
+
+    if payload.github_username and payload.github_username.strip():
+        try:
+            username, github_url = parse_username_input(payload.github_username)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"GitHub: {e}")
+        p = db.query(Participant).filter(Participant.github_username == username).first()
+        if p:
+            p.name = name
+            existing.append(f"GitHub (@{username})")
+        else:
+            db.add(Participant(name=name, github_username=username, github_url=github_url))
+            added.append(f"GitHub (@{username})")
+
+    for plat, raw in (("instagram", payload.instagram), ("x", payload.x), ("linkedin", payload.linkedin)):
+        if not raw or not raw.strip():
+            continue
+        try:
+            detected_plat, normalized = normalize_social_target(raw, plat)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"{plat}: {e}")
+        st = db.query(SocialTarget).filter(SocialTarget.handle_or_url == normalized).first()
+        if st:
+            st.participant_name = name
+            existing.append(detected_plat)
+        else:
+            db.add(SocialTarget(participant_name=name, platform=detected_plat, handle_or_url=normalized))
+            added.append(detected_plat)
+
+    if payload.contract_address and payload.contract_address.strip():
+        try:
+            addr = normalize_contract_address(payload.contract_address)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"Contract: {e}")
+        ct = db.query(SmartContractTarget).filter(SmartContractTarget.contract_address == addr).first()
+        if ct:
+            ct.participant_name = name
+            existing.append("contract")
+        else:
+            db.add(SmartContractTarget(participant_name=name, contract_address=addr))
+            added.append("contract")
+
+    if not added and not existing:
+        raise HTTPException(status_code=400, detail="Provide at least one profile (GitHub, Social, or Contract)")
+
+    db.commit()
+    return {"name": name, "added": added, "existing": existing}
+
+
+def _find_candidate_records(db: Session, participant: str) -> tuple[list[Participant], list[SocialTarget], list[SmartContractTarget]]:
+    """Find Participant, active SocialTarget, and active SmartContractTarget rows matching a candidate."""
+    target_name = participant.strip()
+    groups: dict = {}
+    target_key, _ = match_participant_key(target_name, groups)
+
+    def _matches(raw_name: str | None, fallback: str) -> bool:
+        cand = (raw_name or fallback or "").strip()
+        if cand.lower() == target_name.lower():
+            return True
+        k, _ = match_participant_key(cand, groups)
+        return k == target_key
+
+    participants = [
+        p for p in db.query(Participant).all() if _matches(p.name, p.github_username)
+    ]
+    social_targets = [
+        t
+        for t in db.query(SocialTarget).filter(SocialTarget.is_active.is_(True)).all()
+        if _matches(t.participant_name, t.handle_or_url)
+    ]
+    contract_targets = [
+        c
+        for c in db.query(SmartContractTarget).filter(SmartContractTarget.is_active.is_(True)).all()
+        if _matches(c.participant_name, c.contract_address)
+    ]
+    return participants, social_targets, contract_targets
+
+
+@app.get("/api/candidates/details")
+def get_candidate_details(
+    participant: str = Query(..., description="Candidate name or handle"),
+    db: Session = Depends(get_db),
+):
+    """Fetch a candidate's linked GitHub, social, and contract fields for editing."""
+    participants, social_targets, contract_targets = _find_candidate_records(db, participant)
+    if not participants and not social_targets and not contract_targets:
+        raise HTTPException(status_code=404, detail=f"Candidate '{participant}' not found")
+    by_plat = {t.platform: t.handle_or_url for t in social_targets}
+    return {
+        "name": participant.strip(),
+        "github_username": participants[0].github_username if participants else "",
+        "instagram": by_plat.get("instagram", ""),
+        "x": by_plat.get("x", ""),
+        "linkedin": by_plat.get("linkedin", ""),
+        "contract_address": contract_targets[0].contract_address if contract_targets else "",
+    }
+
+
+@app.put("/api/candidates")
+def update_candidate(
+    payload: CandidateCreate,
+    participant: str = Query(..., description="Original candidate name to update"),
+    db: Session = Depends(get_db),
+):
+    """Update a candidate's name and linked GitHub, social, or contract profiles (0 credits)."""
+    new_name = (payload.name or "").strip()
+    if not new_name:
+        raise HTTPException(status_code=400, detail="Candidate name is required")
+
+    participants, social_targets, contract_targets = _find_candidate_records(db, participant)
+    if not participants and not social_targets and not contract_targets:
+        raise HTTPException(status_code=404, detail=f"Candidate '{participant}' not found")
+
+    for p in participants:
+        p.name = new_name
+    for t in social_targets:
+        t.participant_name = new_name
+    for c in contract_targets:
+        c.participant_name = new_name
+
+    if payload.github_username is not None and payload.github_username.strip():
+        try:
+            username, github_url = parse_username_input(payload.github_username)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"GitHub: {e}")
+        existing_p = db.query(Participant).filter(Participant.github_username == username).first()
+        if existing_p:
+            existing_p.name = new_name
+        else:
+            db.add(Participant(name=new_name, github_username=username, github_url=github_url))
+
+    for plat, raw in (("instagram", payload.instagram), ("x", payload.x), ("linkedin", payload.linkedin)):
+        if raw is None or not raw.strip():
+            continue
+        try:
+            detected_plat, normalized = normalize_social_target(raw, plat)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"{plat}: {e}")
+        existing_st = db.query(SocialTarget).filter(SocialTarget.handle_or_url == normalized).first()
+        if existing_st:
+            existing_st.participant_name = new_name
+            existing_st.is_active = True
+        else:
+            db.add(SocialTarget(participant_name=new_name, platform=detected_plat, handle_or_url=normalized))
+
+    if payload.contract_address is not None and payload.contract_address.strip():
+        try:
+            addr = normalize_contract_address(payload.contract_address)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"Contract: {e}")
+        existing_ct = db.query(SmartContractTarget).filter(SmartContractTarget.contract_address == addr).first()
+        if existing_ct:
+            existing_ct.participant_name = new_name
+            existing_ct.is_active = True
+        else:
+            db.add(SmartContractTarget(participant_name=new_name, contract_address=addr))
+
+    db.commit()
+    mirror_all_to_mongo(db)
+    return {"name": new_name, "updated": True}
+
+
+@app.delete("/api/candidates")
+def delete_candidate(
+    participant: str = Query(..., description="Candidate name or handle to delete"),
+    db: Session = Depends(get_db),
+):
+    """Delete a candidate and all their linked social, contract, and participant records."""
+    participants, social_targets, contract_targets = _find_candidate_records(db, participant)
+    if not participants and not social_targets and not contract_targets:
+        raise HTTPException(status_code=404, detail=f"Candidate '{participant}' not found")
+
+    for t in social_targets:
+        db.query(SocialPostDailySnapshot).filter(SocialPostDailySnapshot.target_id == t.id).delete()
+        db.query(SocialDailySnapshot).filter(SocialDailySnapshot.target_id == t.id).delete()
+        db.query(SocialPostRecord).filter(SocialPostRecord.target_id == t.id).delete()
+        db.delete(t)
+
+    for c in contract_targets:
+        db.query(ContractDailySnapshot).filter(ContractDailySnapshot.contract_id == c.id).delete()
+        db.query(ContractTxRecord).filter(ContractTxRecord.contract_id == c.id).delete()
+        db.delete(c)
+
+    for p in participants:
+        db.delete(p)
+
+    db.commit()
+    mirror_all_to_mongo(db)
+    return {
+        "deleted": participant.strip(),
+        "participants_removed": len(participants),
+        "social_targets_removed": len(social_targets),
+        "contracts_removed": len(contract_targets),
+    }
+
+
+@app.post("/api/candidates/scrape")
+async def scrape_single_candidate(
+    participant: str = Query(..., description="Candidate name or handle to scrape across all platforms"),
+    force: bool = Query(default=True, description="Bypass cooldown for this individual scrape"),
+    db: Session = Depends(get_db),
+):
+    """Scrape all social media (IG, X, LinkedIn), smart contracts, and GitHub repos for one candidate."""
+    target_name = participant.strip()
+    if not target_name:
+        raise HTTPException(status_code=400, detail="participant is required")
+
+    _, social_targets, contract_targets = _find_candidate_records(db, target_name)
+
+    if not social_targets and not contract_targets:
+        raise HTTPException(status_code=404, detail=f"No social or contract targets found for '{target_name}'")
+
+    social_results = [await sync_social_target(db, t, force=force) for t in social_targets]
+    contract_results = [await sync_contract(db, c) for c in contract_targets]
+    gh_results = await sync_all_repos(db)
+    mirror_all_to_mongo(db)
+
+    return {
+        "participant": target_name,
+        "social_synced": len(social_results),
+        "social_results": social_results,
+        "contracts_synced": len(contract_results),
+        "contract_results": contract_results,
+        "github_synced": len(gh_results),
     }
 
 
@@ -481,7 +733,11 @@ def get_participant_report(username: str, db: Session = Depends(get_db)):
 
 
 @app.post("/api/social/targets", status_code=201)
-async def add_social_target(payload: SocialTargetCreate, db: Session = Depends(get_db)):
+async def add_social_target(
+    payload: SocialTargetCreate,
+    sync_now: bool = Query(default=False, description="Set true to scrape immediately; default false saves credits"),
+    db: Session = Depends(get_db),
+):
     try:
         platform, normalized = normalize_social_target(payload.handle_or_url, payload.platform)
     except ValueError as e:
@@ -500,7 +756,11 @@ async def add_social_target(payload: SocialTargetCreate, db: Session = Depends(g
     db.commit()
     db.refresh(target)
 
-    sync_res = await sync_social_target(db, target) if APIFY_TOKENS else {"status": "skipped", "reason": "APIFY_TOKEN not set"}
+    sync_res = (
+        await sync_social_target(db, target, force=True)
+        if sync_now
+        else {"status": "skipped", "reason": "Added without scraping (0 credits spent)"}
+    )
     return {"platform": platform, "target": target.handle_or_url, "sync": sync_res}
 
 
@@ -534,18 +794,28 @@ def toggle_social_lock(
     return {"apify_blocked": state}
 
 
+@app.post("/api/social/browserless-lock")
+def toggle_browserless_lock(
+    blocked: bool = Query(..., description="true to block all Browserless calls, false to allow"),
+    db: Session = Depends(get_db),
+):
+    state = set_browserless_blocked(db, blocked)
+    return {"browserless_blocked": state}
+
+
 @app.post("/api/social/sync")
 async def trigger_social_sync(
     target: str | None = Query(default=None, description="Optional handle or URL to sync only that profile"),
+    force: bool = Query(default=False, description="Bypass cooldown and re-scrape recently synced targets"),
     db: Session = Depends(get_db),
 ):
     if target:
         row = db.query(SocialTarget).filter(SocialTarget.handle_or_url == target).first()
         if not row:
             raise HTTPException(status_code=404, detail=f"Social target '{target}' not found")
-        res = await sync_social_target(db, row)
+        res = await sync_social_target(db, row, force=force)
         return {"synced_targets": 1, "results": [res]}
-    results = await sync_all_social_targets(db)
+    results = await sync_all_social_targets(db, force=force)
     return {"synced_targets": len(results), "results": results}
 
 
@@ -618,9 +888,12 @@ def mongo_recalculate():
 
 
 @app.post("/api/scrape-all")
-async def scrape_all_and_analyze(db: Session = Depends(get_db)):
+async def scrape_all_and_analyze(
+    force: bool = Query(default=False, description="Bypass social cooldown and re-scrape recently synced targets"),
+    db: Session = Depends(get_db),
+):
     gh_results = await sync_all_repos(db)
-    social_results = await sync_all_social_targets(db)
+    social_results = await sync_all_social_targets(db, force=force)
     contract_results = await sync_all_contracts(db)
     mongo_res = mirror_all_to_mongo(db)
 
@@ -1024,53 +1297,55 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MST Buildathon — 15-Day Repo Tracker</title>
+  <title>MST Buildathon — Analytics &amp; Leaderboard</title>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
-    body { margin: 0; background: #0f172a; color: #e2e8f0; padding: 24px; }
+    body { margin: 0; background: #f5f4ef; color: #1c1917; padding: 24px; }
     .container { max-width: 1100px; margin: 0 auto; }
-    h1 { margin: 0 0 6px; font-size: 26px; color: #f8fafc; }
-    .sub { color: #94a3b8; margin-bottom: 20px; font-size: 14px; }
+    h1 { margin: 0 0 6px; font-size: 26px; color: #1c1917; letter-spacing: -0.01em; }
+    .sub { color: #57534e; margin-bottom: 20px; font-size: 14px; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-bottom: 24px; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; }
-    .card h3 { margin: 0 0 12px; font-size: 15px; color: #cbd5e1; }
-    input, button { padding: 9px 12px; border-radius: 6px; border: 1px solid #475569; font-size: 14px; }
-    input { background: #0f172a; color: #f8fafc; width: 100%; margin-bottom: 8px; }
-    button { background: #3b82f6; color: white; border: none; cursor: pointer; font-weight: 600; }
-    button:hover { background: #2563eb; }
-    button.secondary { background: #10b981; }
-    button.secondary:hover { background: #059669; }
+    .card { background: #ffffff; border: 1px solid #e2dfd7; border-radius: 10px; padding: 16px; box-shadow: 0 1px 3px rgba(28, 25, 23, 0.05); }
+    .card h3 { margin: 0 0 12px; font-size: 15px; color: #292524; }
+    input, button { padding: 9px 12px; border-radius: 6px; border: 1px solid #d6d3cb; font-size: 14px; }
+    input { background: #faf9f5; color: #1c1917; width: 100%; margin-bottom: 8px; }
+    button { background: #1f4e5f; color: #ffffff; border: none; cursor: pointer; font-weight: 600; }
+    button:hover { background: #163a47; }
+    button.secondary { background: #2c6e49; }
+    button.secondary:hover { background: #215337; }
     table { width: 100%; border-collapse: collapse; font-size: 14px; }
-    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #334155; }
-    th { color: #94a3b8; font-weight: 600; font-size: 12px; text-transform: uppercase; }
-    a { color: #60a5fa; text-decoration: none; }
-    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #334155; }
-    .plus { color: #4ade80; } .minus { color: #f87171; }
-    .status { font-size: 13px; color: #94a3b8; margin-top: 8px; }
-    .meter-wrap { background: #0f172a; border: 1px solid #334155; border-radius: 999px; height: 12px; overflow: hidden; margin-top: 6px; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #e7e5df; }
+    th { color: #57534e; font-weight: 600; font-size: 12px; text-transform: uppercase; }
+    a { color: #1f4e5f; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #eceae2; color: #1c1917; }
+    .plus { color: #15803d; } .minus { color: #b91c1c; }
+    .status { font-size: 13px; color: #57534e; margin-top: 8px; }
+    .meter-wrap { background: #eceae2; border: 1px solid #d6d3cb; border-radius: 999px; height: 12px; overflow: hidden; margin-top: 6px; }
     .meter-fill { height: 100%; transition: width 0.3s ease; }
-    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 20px; border-bottom: 1px solid #334155; padding-bottom: 12px; }
-    .tab-btn { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; padding: 9px 18px; border-radius: 8px; font-weight: 600; cursor: pointer; }
-    .tab-btn.active { background: #3b82f6; color: #ffffff; border-color: #3b82f6; }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 20px; border-bottom: 1px solid #e2dfd7; padding-bottom: 12px; }
+    .tab-btn { background: #ffffff; color: #44403c; border: 1px solid #d6d3cb; padding: 9px 18px; border-radius: 8px; font-weight: 600; cursor: pointer; }
+    .tab-btn.active { background: #1f4e5f; color: #ffffff; border-color: #1f4e5f; }
     .hidden { display: none; }
-    .toast { position: fixed; bottom: 24px; right: 24px; background: #10b981; color: #ffffff; padding: 14px 20px; border-radius: 10px; font-weight: 600; font-size: 14px; box-shadow: 0 10px 25px rgba(0,0,0,0.45); z-index: 9999; display: none; max-width: 420px; }
-    .toast.error { background: #dc2626; }
+    .toast { position: fixed; bottom: 24px; right: 24px; background: #2c6e49; color: #ffffff; padding: 14px 20px; border-radius: 10px; font-weight: 600; font-size: 14px; box-shadow: 0 10px 25px rgba(28,25,23,0.18); z-index: 9999; display: none; max-width: 420px; }
+    .toast.error { background: #b91c1c; }
   </style>
 </head>
 <body>
   <div id="toast" class="toast"></div>
   <div class="container">
-    <h1>MST Buildathon — 15-Day Analytics &amp; Leaderboard</h1>
+    <h1>MST Buildathon — Analytics &amp; Leaderboard</h1>
     <div class="sub" id="healthBar">Loading status...</div>
 
     <div class="card" style="margin-bottom:20px;">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
         <h3 style="margin:0;">Live API Quota Meter (% Remaining — Free Check)</h3>
         <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-          <button id="scrapeAllBtn" onclick="scrapeAllAndAnalyze()" style="padding:6px 14px; font-size:12px; background:#8b5cf6;">⚡ Scrape All &amp; Refresh Analysis</button>
-          <button id="apifyLockBtn" onclick="toggleApifyBlock()" style="padding:6px 12px; font-size:12px; background:#ef4444;">🔒 Block Apify</button>
+          <button id="scrapeAllBtn" onclick="scrapeAllAndAnalyze()" style="padding:6px 14px; font-size:12px; background:#2f3e46;">⚡ Scrape All &amp; Refresh Analysis</button>
+          <button id="apifyLockBtn" onclick="toggleApifyBlock()" style="padding:6px 12px; font-size:12px; background:#b91c1c;">🔒 Block Apify</button>
+          <button id="browserlessLockBtn" onclick="toggleBrowserlessBlock()" style="padding:6px 12px; font-size:12px; background:#b91c1c;">🔒 Block Browserless</button>
           <button onclick="loadQuota()" style="padding:6px 12px; font-size:12px;">Refresh Quota</button>
         </div>
       </div>
@@ -1081,7 +1356,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <span>Apify Credits Remaining</span>
             <strong id="apifyQuotaText">--%</strong>
           </div>
-          <div class="meter-wrap"><div id="apifyMeter" class="meter-fill" style="width:0%; background:#10b981;"></div></div>
+          <div class="meter-wrap"><div id="apifyMeter" class="meter-fill" style="width:0%; background:#2c6e49;"></div></div>
           <div class="status" id="apifyTokensDetail"></div>
         </div>
         <div>
@@ -1089,9 +1364,60 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <span>GitHub API Remaining</span>
             <strong id="ghQuotaText">--%</strong>
           </div>
-          <div class="meter-wrap"><div id="ghMeter" class="meter-fill" style="width:0%; background:#3b82f6;"></div></div>
+          <div class="meter-wrap"><div id="ghMeter" class="meter-fill" style="width:0%; background:#1f4e5f;"></div></div>
           <div class="status" id="ghQuotaDetail"></div>
         </div>
+      </div>
+    </div>
+
+    <!-- GRAND BUILDATHON LEADERBOARD (70% CONTRACT + 25% SOCIAL + 5% GITHUB) — AT TOP -->
+    <div class="card" style="margin-bottom:20px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+        <h3 style="margin:0;">🏆 Grand Buildathon Leaderboard (70% Smart Contract · 25% Social Media · 5% GitHub)</h3>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <select id="scrapeUserSelect" style="background:#faf9f5; color:#1c1917; border:1px solid #d6d3cb; border-radius:6px; padding:6px 10px; font-size:13px;">
+            <option value="">Select candidate...</option>
+          </select>
+          <button onclick="scrapeSelectedCandidate()" style="padding:6px 12px; font-size:12px;">⚡ Scrape User All Media</button>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Rank</th><th>Participant</th><th>Final Score (0–100)</th><th>Smart Contract (70%)</th><th>Social Media (25%)</th><th>GitHub (5%)</th><th>Last Scraped</th><th>Action</th></tr>
+        </thead>
+        <tbody id="grandBody"><tr><td colspan="8">No participant data yet.</td></tr></tbody>
+      </table>
+    </div>
+
+    <!-- 3D INTERACTIVE SLIDING ALL-USERS FINAL SCORE COMPARISON -->
+    <div class="card" style="margin-bottom:20px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+        <h3 style="margin:0;">3D Interactive All-Users Final Score Comparison (Sliding &amp; Animated)</h3>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <button onclick="slide3d(-1)" style="padding:6px 12px; font-size:12px;">◀ Prev</button>
+          <input id="slideRange" type="range" min="0" max="0" value="0" oninput="onSlideRange(this.value)" style="width:140px; margin:0; accent-color:#1f4e5f;" />
+          <button onclick="slide3d(1)" style="padding:6px 12px; font-size:12px;">Next ▶</button>
+          <button id="autoSlideBtn" class="secondary" onclick="toggleAutoSlide()" style="padding:6px 12px; font-size:12px;">▶ Auto-Slide</button>
+        </div>
+      </div>
+      <div id="grand3dChart" style="width:100%; height:440px;"></div>
+    </div>
+
+    <!-- UNIFIED ADD / EDIT CANDIDATE FORM -->
+    <div class="card" id="candFormCard" style="margin-bottom:24px;">
+      <h3 id="candFormTitle" style="margin-bottom:10px;">➕ Add Candidate (All Details in One Place)</h3>
+      <div class="grid" style="margin-bottom:8px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));">
+        <input id="candName" placeholder="Candidate Name *" />
+        <input id="candGithub" placeholder="GitHub ID / Username" />
+        <input id="candIg" placeholder="Instagram URL or @handle" />
+        <input id="candX" placeholder="X (Twitter) URL or @handle" />
+        <input id="candLi" placeholder="LinkedIn Profile URL" />
+        <input id="candContract" placeholder="Smart Contract (0x...)" />
+      </div>
+      <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+        <button id="candSubmitBtn" onclick="addCandidate()">➕ Add Candidate (0 Credits)</button>
+        <button id="candCancelBtn" class="hidden" onclick="cancelEditCandidate()" style="background:#57534e;">Cancel</button>
+        <span class="status" id="candStatus" style="margin:0;"></span>
       </div>
     </div>
 
@@ -1125,7 +1451,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="card" style="margin-bottom:24px;">
-        <h3>GitHub 15-Day Overall Leaderboard</h3>
+        <h3>GitHub Overall Leaderboard</h3>
         <table>
           <thead>
             <tr>
@@ -1150,7 +1476,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="card" style="margin-bottom:24px;">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
           <h3 style="margin:0;">Individual Git Progress (By User)</h3>
-          <select id="ghUserFilter" onchange="loadGithubUserReport()" style="background:#0f172a; color:#f8fafc; border:1px solid #475569; border-radius:6px; padding:6px 10px; font-size:13px;">
+          <select id="ghUserFilter" onchange="loadGithubUserReport()" style="background:#faf9f5; color:#1c1917; border:1px solid #d6d3cb; border-radius:6px; padding:6px 10px; font-size:13px;">
             <option value="">Select a contributor...</option>
           </select>
         </div>
@@ -1169,24 +1495,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <!-- SOCIAL MEDIA SECTION (PER-PLATFORM ISOLATED) -->
     <div id="socialSection" class="hidden">
-      <div class="grid">
-        <div class="card">
-          <h3 id="socialAddTitle">Add Profile / Post URL</h3>
-          <input id="igInput" placeholder="Username or profile/post URL" />
-          <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            <button onclick="addSocial()">Add &amp; Sync</button>
-            <button class="secondary" onclick="syncSelectedSocial()">Sync Selected</button>
-          </div>
-          <div class="status" id="igStatus"></div>
-        </div>
-
-        <div class="card">
-          <h3 id="socialFilterTitle">Filter User</h3>
-          <select id="igProfileFilter" onchange="loadSocialSection()" style="background:#0f172a; color:#f8fafc; border:1px solid #475569; border-radius:6px; padding:9px 12px; width:100%; margin-bottom:8px; font-size:14px;">
-            <option value="">All Users on This Platform</option>
-          </select>
-          <div class="status" id="selectedSyncStatus">Select a user to view only their posts in the graph below, or click any row.</div>
-        </div>
+      <div class="card" style="margin-bottom:20px;">
+        <h3 id="socialFilterTitle">Filter User</h3>
+        <select id="igProfileFilter" onchange="loadSocialSection()" style="background:#faf9f5; color:#1c1917; border:1px solid #d6d3cb; border-radius:6px; padding:9px 12px; width:100%; margin-bottom:8px; font-size:14px;">
+          <option value="">All Users on This Platform</option>
+        </select>
+        <div class="status" id="selectedSyncStatus">Select a user or click any row below to inspect their posts.</div>
       </div>
 
       <div class="card" style="margin-bottom:24px;">
@@ -1209,21 +1523,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <!-- SMART CONTRACTS SECTION (MST TESTNET) -->
     <div id="contractsSection" class="hidden">
-      <div class="grid">
-        <div class="card">
-          <h3>Add Smart Contract (MST Testnet)</h3>
-          <input id="contractInput" placeholder="0x... or https://testnet.mstscan.com/address/0x..." />
-          <input id="contractOwnerInput" placeholder="Participant name (optional)" />
-          <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            <button onclick="addContract()">Add &amp; Sync Contract</button>
-            <button class="secondary" onclick="syncContracts()">Sync All Contracts</button>
-          </div>
-          <div class="status" id="contractStatus"></div>
+      <div class="card" style="margin-bottom:20px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+        <div>
+          <h3 style="margin:0;">Smart Contracts (MST Testnet)</h3>
+          <div class="status" id="contractStatus" style="margin-top:4px;">Add contracts via the Add Candidate form above.</div>
         </div>
+        <button class="secondary" onclick="syncContracts()">Sync All Contracts</button>
       </div>
 
       <div class="card" style="margin-bottom:24px;">
-        <h3>Smart Contracts 15-Day Leaderboard (Gas Spent &amp; Caller Gas)</h3>
+        <h3>Smart Contracts Leaderboard (Gas Spent &amp; Caller Gas)</h3>
         <table>
           <thead>
             <tr><th>Rank</th><th>Participant / Contract</th><th>Score</th><th>Gas Spent</th><th>Caller Gas</th><th>Total Txs</th><th>OK Txs</th><th>Failed Txs</th><th>Callers</th><th>Verified</th><th>Last Scraped</th></tr>
@@ -1248,31 +1557,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <canvas id="contractChart"></canvas>
         </div>
       </div>
-    </div>
-
-    <!-- 3D INTERACTIVE SLIDING ALL-USERS FINAL SCORE COMPARISON -->
-    <div class="card" style="margin-bottom:24px;">
-      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
-        <h3 style="margin:0;">3D Interactive All-Users Final Score Comparison (Sliding &amp; Animated)</h3>
-        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-          <button onclick="slide3d(-1)" style="padding:6px 12px; font-size:12px;">◀ Prev</button>
-          <input id="slideRange" type="range" min="0" max="0" value="0" oninput="onSlideRange(this.value)" style="width:140px; margin:0; accent-color:#3b82f6;" />
-          <button onclick="slide3d(1)" style="padding:6px 12px; font-size:12px;">Next ▶</button>
-          <button id="autoSlideBtn" class="secondary" onclick="toggleAutoSlide()" style="padding:6px 12px; font-size:12px;">▶ Auto-Slide</button>
-        </div>
-      </div>
-      <div id="grand3dChart" style="width:100%; height:460px;"></div>
-    </div>
-
-    <!-- GRAND BUILDATHON LEADERBOARD (70% CONTRACT + 25% SOCIAL + 5% GITHUB) -->
-    <div class="card" style="margin-bottom:24px;">
-      <h3>🏆 Grand Buildathon Leaderboard (70% Smart Contract · 25% Social Media · 5% GitHub)</h3>
-      <table>
-        <thead>
-          <tr><th>Rank</th><th>Participant</th><th>Final Score (0–100)</th><th>Smart Contract (70%)</th><th>Social Media (25%)</th><th>GitHub (5%)</th><th>Last Scraped</th></tr>
-        </thead>
-        <tbody id="grandBody"><tr><td colspan="7">No participant data yet.</td></tr></tbody>
-      </table>
     </div>
 
     <!-- OVERALL CROSS-PLATFORM RANKING -->
@@ -1318,7 +1602,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } else if (isContracts) {
         await loadContractsSection();
       } else {
-        document.getElementById('socialAddTitle').innerText = `Add ${label} User / Post URL`;
         document.getElementById('socialFilterTitle').innerText = `Select ${label} User`;
         document.getElementById('socialLbTitle').innerText = `${label} Engagement Leaderboard`;
         document.getElementById('postChartTitle').innerText = `${label} Post Analytics — Views, Likes, Comments & Score`;
@@ -1326,6 +1609,97 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         await refreshProfileFilter();
         await loadSocialSection();
       }
+    }
+
+    let editingCandidateOriginal = null;
+
+    function cancelEditCandidate() {
+      editingCandidateOriginal = null;
+      for (const id of ['candName', 'candGithub', 'candIg', 'candX', 'candLi', 'candContract']) {
+        document.getElementById(id).value = '';
+      }
+      document.getElementById('candFormTitle').innerText = '➕ Add Candidate (All Details in One Place)';
+      document.getElementById('candSubmitBtn').innerText = '➕ Add Candidate (0 Credits)';
+      document.getElementById('candCancelBtn').classList.add('hidden');
+      document.getElementById('candStatus').innerText = '';
+    }
+
+    async function editCandidate(participantName) {
+      const resp = await fetch(`/api/candidates/details?participant=${encodeURIComponent(participantName)}`);
+      const data = await resp.json();
+      if (!resp.ok) {
+        showToast(data.detail || 'Could not load candidate details', true);
+        return;
+      }
+      editingCandidateOriginal = participantName;
+      document.getElementById('candName').value = data.name || '';
+      document.getElementById('candGithub').value = data.github_username || '';
+      document.getElementById('candIg').value = data.instagram || '';
+      document.getElementById('candX').value = data.x || '';
+      document.getElementById('candLi').value = data.linkedin || '';
+      document.getElementById('candContract').value = data.contract_address || '';
+      document.getElementById('candFormTitle').innerText = `✏️ Edit Candidate: ${participantName}`;
+      document.getElementById('candSubmitBtn').innerText = '💾 Save Changes';
+      document.getElementById('candCancelBtn').classList.remove('hidden');
+      document.getElementById('candStatus').innerText = `Editing ${participantName}...`;
+      document.getElementById('candFormCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+
+    async function deleteCandidate(participantName) {
+      if (!confirm(`Delete "${participantName}" and all their tracked social/contract data?`)) return;
+      const resp = await fetch(`/api/candidates?participant=${encodeURIComponent(participantName)}`, { method: 'DELETE' });
+      const data = await resp.json();
+      if (!resp.ok) {
+        showToast(data.detail || 'Error deleting candidate', true);
+        return;
+      }
+      showToast(`Deleted ${data.deleted}`);
+      if (editingCandidateOriginal === participantName) cancelEditCandidate();
+      await loadHealth();
+      await loadOverallRanking();
+      await switchTab(activePlatform);
+    }
+
+    async function addCandidate() {
+      const statusEl = document.getElementById('candStatus');
+      const payload = {
+        name: document.getElementById('candName').value.trim(),
+        github_username: document.getElementById('candGithub').value.trim() || null,
+        instagram: document.getElementById('candIg').value.trim() || null,
+        x: document.getElementById('candX').value.trim() || null,
+        linkedin: document.getElementById('candLi').value.trim() || null,
+        contract_address: document.getElementById('candContract').value.trim() || null
+      };
+      if (!payload.name) {
+        showToast('Candidate name is required', true);
+        return;
+      }
+      const isEdit = !!editingCandidateOriginal;
+      statusEl.innerText = isEdit ? 'Updating candidate...' : 'Saving candidate...';
+      const url = isEdit
+        ? `/api/candidates?participant=${encodeURIComponent(editingCandidateOriginal)}`
+        : '/api/candidates';
+      const resp = await fetch(url, {
+        method: isEdit ? 'PUT' : 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload)
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        const msg = data.detail || 'Error saving candidate';
+        statusEl.innerText = msg;
+        showToast(msg, true);
+        return;
+      }
+      const msg = isEdit
+        ? `Updated ${data.name}`
+        : `Saved ${data.name} (${data.added.length} added, ${data.existing.length} linked)`;
+      cancelEditCandidate();
+      statusEl.innerText = msg;
+      showToast(msg);
+      await loadHealth();
+      await loadOverallRanking();
+      await switchTab(activePlatform);
     }
 
     async function loadHealth() {
@@ -1434,10 +1808,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         options: {
           responsive: true,
           maintainAspectRatio: false,
-          plugins: { legend: { labels: { color: '#e2e8f0' } } },
+          plugins: { legend: { labels: { color: '#44403c' } } },
           scales: {
-            x: { ticks: { color: '#e2e8f0' }, grid: { color: '#334155' } },
-            y: { beginAtZero: true, ticks: { color: '#94a3b8' }, grid: { color: '#334155' } }
+            x: { ticks: { color: '#44403c' }, grid: { color: '#e7e5df' } },
+            y: { beginAtZero: true, ticks: { color: '#57534e' }, grid: { color: '#e7e5df' } }
           }
         }
       });
@@ -1532,8 +1906,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             }
           },
           scales: {
-            x: { ticks: { color: '#e2e8f0', autoSkip: false, maxRotation: 35, minRotation: 15 }, grid: { color: '#334155' } },
-            y: { beginAtZero: true, ticks: { color: '#94a3b8' }, grid: { color: '#334155' } }
+            x: { ticks: { color: '#44403c', autoSkip: false, maxRotation: 35, minRotation: 15 }, grid: { color: '#e7e5df' } },
+            y: { beginAtZero: true, ticks: { color: '#57534e' }, grid: { color: '#e7e5df' } }
           }
         }
       });
@@ -1614,9 +1988,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function meterColor(pct) {
-      if (pct >= 50) return '#10b981';
-      if (pct >= 20) return '#f59e0b';
-      return '#ef4444';
+      if (pct >= 50) return '#2c6e49';
+      if (pct >= 20) return '#b45309';
+      return '#b91c1c';
     }
 
     let apifyBlockedState = false;
@@ -1625,10 +1999,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const btn = document.getElementById('apifyLockBtn');
       if (apifyBlockedState) {
         btn.innerText = '🔒 APIFY BLOCKED (Click to Unlock)';
-        btn.style.background = '#dc2626';
+        btn.style.background = '#b91c1c';
       } else {
         btn.innerText = '🔓 Apify Active (Click to Block)';
-        btn.style.background = '#10b981';
+        btn.style.background = '#2c6e49';
       }
     }
 
@@ -1638,10 +2012,30 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       updateLockButton(res.apify_blocked);
     }
 
+    let browserlessBlockedState = false;
+    function updateBrowserlessLockButton(blocked) {
+      browserlessBlockedState = !!blocked;
+      const btn = document.getElementById('browserlessLockBtn');
+      if (browserlessBlockedState) {
+        btn.innerText = '🔒 BROWSERLESS BLOCKED (Click to Unlock)';
+        btn.style.background = '#b91c1c';
+      } else {
+        btn.innerText = '🔓 Browserless Active (Click to Block)';
+        btn.style.background = '#2c6e49';
+      }
+    }
+
+    async function toggleBrowserlessBlock() {
+      const nextState = !browserlessBlockedState;
+      const res = await (await fetch(`/api/social/browserless-lock?blocked=${nextState}`, {method: 'POST'})).json();
+      updateBrowserlessLockButton(res.browserless_blocked);
+    }
+
     async function loadQuota() {
       const q = await (await fetch('/api/quota')).json();
       const ap = q.apify || {};
       updateLockButton(ap.blocked);
+      updateBrowserlessLockButton((q.browserless || {}).blocked);
       const apPct = ap.configured ? (ap.remaining_percent ?? 0) : 0;
       document.getElementById('apifyQuotaText').innerText = ap.configured
         ? `${apPct}% left ($${(ap.total_max_usd - ap.total_used_usd).toFixed(2)} / $${ap.total_max_usd})`
@@ -1650,7 +2044,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       apBar.style.width = `${apPct}%`;
       apBar.style.background = meterColor(apPct);
       document.getElementById('apifyTokensDetail').innerText = (ap.tokens || []).map(t =>
-        t.ok ? `${t.label}: ${t.remaining_percent}% left ($${t.remaining_usd})` : `${t.label}: ${t.error}`
+        t.ok ? `${t.active ? '▶ ' : ''}${t.label}: ${t.remaining_percent}% left ($${t.remaining_usd})` : `${t.label}: ${t.error}`
       ).join(' · ');
 
       const gh = q.github || {};
@@ -1699,10 +2093,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         options: {
           responsive: true,
           maintainAspectRatio: false,
-          plugins: { legend: { labels: { color: '#e2e8f0' } } },
+          plugins: { legend: { labels: { color: '#44403c' } } },
           scales: {
-            x: { ticks: { color: '#e2e8f0' }, grid: { color: '#334155' } },
-            y: { beginAtZero: true, ticks: { color: '#94a3b8' }, grid: { color: '#334155' } }
+            x: { ticks: { color: '#44403c' }, grid: { color: '#e7e5df' } },
+            y: { beginAtZero: true, ticks: { color: '#57534e' }, grid: { color: '#e7e5df' } }
           }
         }
       });
@@ -1763,7 +2157,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <td>${Number(r.social_weighted)} <span class="status">(raw: ${Number(r.social_raw)})</span></td>
           <td>${Number(r.github_weighted)} <span class="status">(raw: ${Number(r.github_raw)})</span></td>
           <td>${fmtDate(r.last_scraped_at)}</td>
-        </tr>`).join('') : '<tr><td colspan="7">No participant data yet.</td></tr>';
+          <td style="white-space:nowrap;">
+            <button data-participant="${escHtml(r.participant)}" onclick="scrapeCandidate(this.dataset.participant)" style="padding:4px 8px; font-size:12px;">⚡ Scrape</button>
+            <button data-participant="${escHtml(r.participant)}" onclick="editCandidate(this.dataset.participant)" style="padding:4px 8px; font-size:12px; background:#57534e;">✏️ Edit</button>
+            <button data-participant="${escHtml(r.participant)}" onclick="deleteCandidate(this.dataset.participant)" style="padding:4px 8px; font-size:12px; background:#b91c1c;">🗑️ Delete</button>
+          </td>
+        </tr>`).join('') : '<tr><td colspan="8">No participant data yet.</td></tr>';
+
+      const scrapeSel = document.getElementById('scrapeUserSelect');
+      const prevScrape = scrapeSel.value;
+      scrapeSel.innerHTML = (grows.length
+        ? grows.map(r => `<option value="${escHtml(r.participant)}">${escHtml(r.participant)}</option>`).join('')
+        : '<option value="">No candidates yet</option>');
+      if (prevScrape && grows.some(r => r.participant === prevScrape)) scrapeSel.value = prevScrape;
 
       allGrandRows = grows;
       const maxStart = Math.max(0, allGrandRows.length - WINDOW_SIZE);
@@ -1806,6 +2212,42 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         showToast(msg, true);
       } finally {
         btn.disabled = false;
+      }
+      await loadQuota();
+      await switchTab(activePlatform);
+      await loadOverallRanking();
+    }
+
+    async function scrapeSelectedCandidate() {
+      const name = document.getElementById('scrapeUserSelect').value;
+      if (!name) {
+        showToast('Select a candidate first', true);
+        return;
+      }
+      await scrapeCandidate(name);
+    }
+
+    async function scrapeCandidate(participantName) {
+      const st = document.getElementById('scrapeAllStatus');
+      st.innerText = `Scraping all media & contracts for ${participantName}...`;
+      try {
+        const res = await fetch(`/api/candidates/scrape?participant=${encodeURIComponent(participantName)}&force=true`, {method: 'POST'});
+        const data = await res.json();
+        if (!res.ok) {
+          const msg = data.detail || 'Scrape error';
+          st.innerText = msg;
+          showToast(msg, true);
+          return;
+        }
+        const okSoc = (data.social_results || []).filter(r => r.status === 'success').length;
+        const blkSoc = (data.social_results || []).filter(r => r.status === 'blocked').length;
+        const msg = `Done for ${data.participant}! Social: ${okSoc} synced, ${blkSoc} blocked · Contracts: ${data.contracts_synced} synced.`;
+        st.innerText = msg;
+        showToast(msg);
+      } catch (e) {
+        const msg = 'Scrape error: ' + e;
+        st.innerText = msg;
+        showToast(msg, true);
       }
       await loadQuota();
       await switchTab(activePlatform);
@@ -1912,15 +2354,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const camY = 1.65 * Math.sin(orbitAngle);
 
       const layout = {
-        paper_bgcolor: '#1e293b',
-        plot_bgcolor: '#0f172a',
+        paper_bgcolor: '#ffffff',
+        plot_bgcolor: '#faf9f5',
         margin: { l: 0, r: 0, t: 10, b: 0 },
-        font: { color: '#e2e8f0' },
-        legend: { orientation: 'h', y: 1.04, font: { color: '#e2e8f0' } },
+        font: { color: '#1c1917' },
+        legend: { orientation: 'h', y: 1.04, font: { color: '#44403c' } },
         scene: {
-          xaxis: { title: 'Participant (Slide)', tickvals: xTickVals, ticktext: xTickText, gridcolor: '#334155', color: '#cbd5e1' },
-          yaxis: { title: 'Pillar', tickvals: [0, 1, 2, 3], ticktext: ['Contract 70%', 'Social 25%', 'GitHub 5%', 'Final Score'], gridcolor: '#334155', color: '#cbd5e1' },
-          zaxis: { title: 'Score', range: [0, 105], gridcolor: '#334155', color: '#cbd5e1' },
+          xaxis: { title: 'Participant (Slide)', tickvals: xTickVals, ticktext: xTickText, gridcolor: '#e2dfd7', color: '#44403c' },
+          yaxis: { title: 'Pillar', tickvals: [0, 1, 2, 3], ticktext: ['Contract 70%', 'Social 25%', 'GitHub 5%', 'Final Score'], gridcolor: '#e2dfd7', color: '#44403c' },
+          zaxis: { title: 'Score', range: [0, 105], gridcolor: '#e2dfd7', color: '#44403c' },
           camera: { eye: { x: camX, y: camY, z: 0.95 } }
         }
       };

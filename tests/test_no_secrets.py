@@ -40,7 +40,20 @@ class TestNoSecrets(unittest.TestCase):
 
     def test_env_example_has_no_secret_values(self):
         env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
-        for key in ("GITHUB_TOKEN", "APIFY_TOKEN", "APIFY_TOKENS", "API_SECRET", "MONGO_URL"):
+        for key in (
+            "GITHUB_TOKEN",
+            "APIFY_TOKEN",
+            "APIFY_TOKEN_1",
+            "APIFY_TOKEN_2",
+            "APIFY_TOKEN_3",
+            "APIFY_TOKEN_4",
+            "APIFY_TOKEN_5",
+            "APIFY_TOKENS",
+            "API_SECRET",
+            "MONGO_URL",
+            "BROWSERLESS_TOKEN",
+            "BROWSERLESS_TOKEN_2",
+        ):
             match = re.search(rf"^{key}=(.*)$", env_example, flags=re.MULTILINE)
             self.assertIsNotNone(match, f"{key} missing from .env.example")
             self.assertEqual(

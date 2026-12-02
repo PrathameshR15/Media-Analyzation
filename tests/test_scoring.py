@@ -241,10 +241,80 @@ class TestSocialScoring(unittest.TestCase):
         html = dashboard()
         self.assertIn("escHtml", html)
         self.assertIn("safeUrl", html)
+        self.assertIn("browserlessLockBtn", html)
+        self.assertIn("scrapeUserSelect", html)
+        self.assertIn("scrapeCandidate", html)
+        self.assertIn("editCandidate", html)
+        self.assertIn("deleteCandidate", html)
+        for field_id in ("candName", "candGithub", "candIg", "candX", "candLi", "candContract"):
+            self.assertIn(field_id, html)
+        self.assertLess(html.index('id="grandBody"'), html.index('id="githubSection"'))
         cors_mw = [m for m in app.user_middleware if "CORSMiddleware" in str(m.cls)]
         self.assertTrue(cors_mw)
         if "*" in CORS_ORIGINS:
             self.assertFalse(cors_mw[0].kwargs.get("allow_credentials"))
+
+    def test_browserless_x_parser_and_snowflake(self):
+        from app.apify_sync import _parse_compact_int, _parse_x_browserless_html, _snowflake_to_utc
+
+        self.assertEqual(_parse_compact_int("1.2K"), 1200)
+        self.assertEqual(_parse_compact_int("12 Likes. Like"), 12)
+        self.assertIsNone(_parse_compact_int("View count"))
+
+        dt = _snowflake_to_utc("1325473366690603008")
+        self.assertIsNotNone(dt)
+        self.assertEqual(dt.year, 2020)
+
+        sample_html = """
+        <ul><li>
+          <div role="link" data-href="/user1/status/1325473366690603008">
+            <article>
+              <div lang="en">Hello <b>MST</b>!</div>
+              <div data-engagement-action="reply"><button aria-label="2 Replies. Reply"></button></div>
+              <div data-engagement-action="retweet"><button aria-label="3 reposts. Repost"></button></div>
+              <div data-engagement-action="like"><button aria-label="15 Likes. Like"></button></div>
+              <div data-engagement-action="generic"><button aria-label="1.5K Views"></button></div>
+            </article>
+          </div>
+        </li></ul>
+        """
+        posts = _parse_x_browserless_html(sample_html, "https://x.com/user1", limit=10)
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["post_url"], "https://x.com/user1/status/1325473366690603008")
+        self.assertEqual(posts[0]["caption"], "Hello MST !")
+        self.assertEqual(posts[0]["comments"], 2)
+        self.assertEqual(posts[0]["reposts"], 3)
+        self.assertEqual(posts[0]["likes"], 15)
+        self.assertEqual(posts[0]["views"], 1500)
+
+    def test_social_sync_cooldown_skips_recent_target(self):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from app.apify_sync import check_social_sync_cooldown
+
+        recent_target = SimpleNamespace(
+            platform="instagram",
+            handle_or_url="https://www.instagram.com/demo/",
+            last_synced_at=datetime.now(timezone.utc),
+        )
+        res = check_social_sync_cooldown(recent_target, force=False)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["status"], "skipped")
+        self.assertIn("0 credits spent", res["reason"])
+        self.assertIsNone(check_social_sync_cooldown(recent_target, force=True))
+
+    def test_apify_5_token_cycle_order(self):
+        from app.apify_sync import _iter_apify_cycle
+
+        tokens = ["t1", "t2", "t3", "t4", "t5"]
+        self.assertEqual(
+            _iter_apify_cycle(tokens, 0),
+            [(0, "t1"), (1, "t2"), (2, "t3"), (3, "t4"), (4, "t5")],
+        )
+        self.assertEqual(
+            _iter_apify_cycle(tokens, 3),
+            [(3, "t4"), (4, "t5"), (0, "t1"), (1, "t2"), (2, "t3")],
+        )
 
 
 if __name__ == "__main__":
